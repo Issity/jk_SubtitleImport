@@ -31,6 +31,7 @@ var subsTotal = 0;
 var fps = 0;
 var extendOrNot = null; // 0 - don't extend; 1 - extend
 var warnIfSubsLonger = null
+var layerMode = null; // 0 - single layer; 1 - separate layers
 var textLeading = 0;
 var scriptName = "JK_SubtitleImport";
 var scriptVer = "0.1.2";
@@ -69,6 +70,13 @@ function readSettings() {
   else {
     checkWarnExtend.value = true;
   }
+
+  if (app.settings.haveSetting(SettingsSectionName, "LayerMode")) {
+    dropLayerMode.selection = app.settings.getSetting(SettingsSectionName, "LayerMode");
+  }
+  else {
+    dropLayerMode.selection = 0;
+  }
 }
 
 function saveSettings() {
@@ -76,6 +84,7 @@ function saveSettings() {
   app.settings.saveSetting(SettingsSectionName, "Rounding", dropRounding.selection.index);
   app.settings.saveSetting(SettingsSectionName, "Extend", dropExtend.selection.index);
   app.settings.saveSetting(SettingsSectionName, "ExtendWarn", checkWarnExtend.value);
+  app.settings.saveSetting(SettingsSectionName, "LayerMode", dropLayerMode.selection.index);
 }
 
 var w = (this instanceof Panel) ? this : new Window('palette {text: "' + scriptName + ' v' + scriptVer + '", alignChildren: "fill"}');
@@ -89,6 +98,11 @@ var w = (this instanceof Panel) ? this : new Window('palette {text: "' + scriptN
     w.grpRounding.add('statictext {text: "Keyframe rounding"}');
     var dropRounding = w.grpRounding.add("dropdownlist", undefined, ["Round up", "Round down", "Round math", "No rounding"]);
   w.sep2 = w.add("panel");
+  w.grpLayerMode = w.add("group");
+  w.grpLayerMode.orientation = "column";
+    w.grpLayerMode.add('statictext {text: "Layer mode"}');
+    var dropLayerMode = w.grpLayerMode.add("dropdownlist", undefined, ["Single layer", "Separate layers"]);
+  w.sep2b = w.add("panel");
   w.grpExtend = w.add("group");
   w.grpExtend.orientation = "column";
     w.grpExtend.add('statictext {text: "Extend timeline"}');
@@ -125,6 +139,12 @@ dropAlign.onChange = function () {
   saveSettings();
 }
 
+dropLayerMode.onChange = function () {
+  layerMode = dropLayerMode.selection.index;
+  saveSettings();
+}
+dropLayerMode.onChange(); // force assign initial value
+
 function main() {
   var i = 0;
   allSubtitles = [];
@@ -140,9 +160,7 @@ function main() {
     if (checkIfTextLayerIsSelected() != false) { // TODO invoke checkIfTextLayerIsSelected only once
       templateSubLayer = checkIfTextLayerIsSelected();
       fps = templateSubLayer.containingComp.frameRate;
-      newSubLayer = duplicateAndResetLayer(templateSubLayer, SRTFileName);
-      // newSourceText = newSubLayer.property("ADBE Text Properties").property("ADBE Text Document"); // redundant?
-      textLeading = Math.round(newSubLayer.property("ADBE Text Properties").property("ADBE Text Document").value.leading);
+      textLeading = Math.round(templateSubLayer.property("ADBE Text Properties").property("ADBE Text Document").value.leading);
       textLeading = textLeading * dropAlign.selection.index / 2; // not very elegant shortcut
       // Depending on alignment option, leading is multiplied by 0, 0.5 or 1
 
@@ -151,14 +169,24 @@ function main() {
         subsTotal++;
       } while ((allSubtitles[subsTotal - 1][5]) && !(allSubtitles[subsTotal - 1][6]));
       // repeat as long as complete segment can be read and we didn't reach EOF
-      addSubtitlesToLayer(allSubtitles, newSubLayer, textLeading);
-      newSubLayer.enabled = true;
-      setLayerOutToLastTextKeyframe(newSubLayer);
-      if (warnIfSubsLonger && isLayerLongerThanComp(newSubLayer)) {
-        alert("Subtitles are longer than comp!");
-      }
-      if (extendOrNot == 1) {
-        setCompEnd(newSubLayer);
+      
+      if (layerMode == 0) {
+        // Single layer mode
+        newSubLayer = duplicateAndResetLayer(templateSubLayer, SRTFileName);
+        addSubtitlesToLayer(allSubtitles, newSubLayer, textLeading);
+        newSubLayer.enabled = true;
+        setLayerOutToLastTextKeyframe(newSubLayer);
+        if (warnIfSubsLonger && isLayerLongerThanComp(newSubLayer)) {
+          alert("Subtitles are longer than comp!");
+        }
+        if (extendOrNot == 1) {
+          setCompEnd(newSubLayer);
+        }
+      } else {
+        // Separate layers mode
+        createSeparateLayers(allSubtitles, templateSubLayer, textLeading);
+        templateSubLayer.enabled = false;
+        templateSubLayer.selected = false;
       }
     }
     SRTFile.close();
@@ -298,6 +326,96 @@ function addSubtitlesToLayer(subtitles, txtLayer, leading) {
 function addMarker(layer, time, text) {
   var myMarker = new MarkerValue(text);
   layer.property("ADBE Marker").setValueAtTime(time, myMarker);
+}
+
+/*
+subtitles (array of subtitleSegment)
+templateLayer (TextLayer) - template layer to use for creating new layers
+leading (Number)
+
+Creates a separate text layer for each subtitle segment.
+*/
+function createSeparateLayers(subtitles, templateLayer, leading) {
+  var i = 0;
+  var newLayer = null;
+  var roundedIN = 0;
+  var roundedOUT = 0;
+  var prevOUT = 0;
+  var anchorValue = [0, 0];
+  var sourceText = null;
+  var anchorPoint = null;
+  var layerName = "";
+  var longestLayerOut = 0;
+  
+  for (i = 0; i < subsTotal; i++) {
+    if (!subtitles[i][5]) continue; // skip incomplete segments
+    
+    prevOUT = roundedOUT;
+    roundedIN = roundToNearestFrame(subtitles[i][1], fps);
+    roundedOUT = roundToNearestFrame(subtitles[i][2], fps);
+    
+    // Check for timestamp overlaps
+    if (prevOUT > roundedIN) {
+      roundedIN = prevOUT;
+    }
+    if (roundedIN > roundedOUT) {
+      var tmp = roundedOUT;
+      roundedOUT = roundedIN;
+      roundedIN = tmp;
+    }
+    
+    // Create new layer for this subtitle
+    newLayer = templateLayer.duplicate();
+    newLayer.moveToBeginning();
+    
+    // Name the layer with subtitle number and text preview
+    var subNumber = String(i);
+    // Get first line or first ~30 characters of subtitle text
+    var textPreview = subtitles[i][3].split("\n")[0]; // Get first line
+    if (textPreview.length > 30) {
+      textPreview = textPreview.substr(0, 30);
+    }
+    layerName = subNumber + "_" + textPreview;
+    newLayer.name = layerName;
+    
+    // Set layer in and out points
+    newLayer.inPoint = roundedIN;
+    newLayer.outPoint = roundedOUT;
+    
+    // Set the text content
+    sourceText = newLayer.property("ADBE Text Properties").property("ADBE Text Document");
+    sourceText.setValue(subtitles[i][3]);
+    
+    // Set anchor point based on number of lines
+    anchorPoint = newLayer.property("ADBE Transform Group").property("ADBE Anchor Point");
+    anchorValue = [0, (subtitles[i][4] - 1) * leading];
+    anchorPoint.setValue(anchorValue);
+    
+    // Enable the layer
+    newLayer.enabled = true;
+    newLayer.selected = false;
+    
+    // Track the longest layer for comp extension
+    if (roundedOUT > longestLayerOut) {
+      longestLayerOut = roundedOUT;
+    }
+  }
+  
+  // Extend comp if needed
+  if (extendOrNot == 1) {
+    var comp = templateLayer.containingComp;
+    if (comp.duration < longestLayerOut) {
+      comp.duration = longestLayerOut - comp.workAreaStart;
+    }
+  }
+  
+  // Warn if subtitles are longer than comp
+  if (warnIfSubsLonger) {
+    var comp = templateLayer.containingComp;
+    if (fixAEMath(longestLayerOut) > (fixAEMath(comp.workAreaStart + comp.workAreaDuration))) {
+      alert("Subtitles are longer than comp!");
+    }
+  }
 }
 
 /*
